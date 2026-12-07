@@ -607,6 +607,92 @@ app.post('/api/admin/sync-payment', async (req, res) => {
   }
 });
 
+// ── AGM 2026 certificate lookup ─────────────────────────────────────────────
+// POST /api/agm-certificate
+// Body: { registrationCode, surname }
+// Returns the registrant's name and certificate number when the code exists and the
+// surname is one of the words in the registered name. Used by portal/agm-certificate.html.
+// Registration codes come in two formats sharing one counter:
+//   AGM00042       (registration page)
+//   AGM-2026-0042  (Paystack webhook fallback)
+const certLookupHits = new Map(); // ip -> { count, resetAt }
+const CERT_LOOKUP_LIMIT = 20;
+const CERT_LOOKUP_WINDOW_MS = 15 * 60 * 1000;
+
+function certLookupAllowed(ip) {
+  const now = Date.now();
+  const entry = certLookupHits.get(ip);
+  if (!entry || entry.resetAt < now) {
+    certLookupHits.set(ip, { count: 1, resetAt: now + CERT_LOOKUP_WINDOW_MS });
+    if (certLookupHits.size > 5000) {
+      for (const [k, v] of certLookupHits) if (v.resetAt < now) certLookupHits.delete(k);
+    }
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= CERT_LOOKUP_LIMIT;
+}
+
+function lettersOnly(s) {
+  return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z]/g, '');
+}
+
+function surnameMatches(fullName, surname) {
+  const want = lettersOnly(surname);
+  if (want.length < 2) return false;
+  const words = String(fullName || '').split(/[\s,.\/]+/);
+  for (const word of words) {
+    if (lettersOnly(word) === want) return true;                       // e.g. "Ayinde-Okonkwo"
+    if (word.split('-').some(part => lettersOnly(part) === want)) return true; // e.g. "Okonkwo"
+  }
+  return false;
+}
+
+app.post('/api/agm-certificate', async (req, res) => {
+  if (!adminInitialized) return res.status(503).json({ error: 'Certificate service is not available right now. Please try again later.' });
+
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  if (!certLookupAllowed(ip)) {
+    return res.status(429).json({ error: 'Too many attempts. Please wait 15 minutes and try again.' });
+  }
+
+  const rawCode = String((req.body && req.body.registrationCode) || '').toUpperCase().replace(/\s+/g, '');
+  const surname = String((req.body && req.body.surname) || '').trim();
+  const m = rawCode.match(/^(?:AGM)?-?(?:2026-)?0*(\d{1,5})$/);
+  if (!m || !surname) {
+    return res.status(400).json({ error: 'Enter your registration number (e.g. AGM00042) and your surname.' });
+  }
+  const n = parseInt(m[1], 10);
+  const candidates = ['AGM' + String(n).padStart(5, '0'), 'AGM-2026-' + String(n).padStart(4, '0')];
+
+  try {
+    const db = admin.database();
+    let reg = null;
+    for (const code of candidates) {
+      const snap = await db.ref('events/agm-2026').orderByChild('registrationCode').equalTo(code).once('value');
+      if (snap.exists()) {
+        snap.forEach(child => { if (!reg) reg = child.val(); });
+        break;
+      }
+    }
+
+    // Same message whether the code or the surname is wrong, so codes can't be probed
+    if (!reg || !reg.verified || !surnameMatches(reg.name, surname)) {
+      return res.status(404).json({ error: 'No registration matches that registration number and surname. Check both and try again.' });
+    }
+
+    console.log(`[${new Date().toISOString()}] AGM certificate issued — ${reg.registrationCode}`);
+    return res.json({
+      name: reg.name,
+      registrationCode: reg.registrationCode,
+      certNo: 'NIEE/AGM/26/' + String(n).padStart(4, '0'),
+    });
+  } catch (err) {
+    console.error('[AGM Certificate] Lookup failed:', err.message);
+    return res.status(500).json({ error: 'Could not look up your registration. Please try again shortly.' });
+  }
+});
+
 app.get('/health', (_req, res) => res.json({ status: 'ok', adminReady: adminInitialized, paystackWebhookReady: !!PAYSTACK_SECRET_KEY }));
 
 app.listen(PORT, () => {
